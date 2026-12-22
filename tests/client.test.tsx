@@ -54,6 +54,10 @@ vi.mock("@getpaseo/plugin/client", () => ({
 }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({
   Icon: "Icon",
+  FlatList: ({ data, renderItem, ...props }: {
+    data: unknown[];
+    renderItem: (info: { item: unknown }) => React.ReactNode;
+  }) => React.createElement("FlatList", props, data.map((item) => renderItem({ item }))),
   TextInput: "TextInput",
   ScrollView: "ScrollView",
   Modal: Object.assign(
@@ -456,4 +460,74 @@ test("repository workspace creation prevents switching away and losing the pendi
   expect(button("项目").props.disabled).toBe(true);
   await act(async () => finish({ workspaceId: "ws", title: "demo", localPath: repo.localPath }));
   expect(button("项目").props.disabled).toBe(false);
+});
+
+test("reaching the end appends unique repositories once and stops on the last page", async () => {
+  const nextPage = { provider: "gitlab", page: 2 };
+  state.list
+    .mockResolvedValueOnce({ repos: [repo], auth, nextPage })
+    .mockResolvedValue({
+      repos: [repo, { ...repo, id: "mobile", fullName: "team/mobile" }],
+      auth,
+    });
+  await mount();
+  const end = () =>
+    renderer.root.findByType("FlatList" as never).props.onEndReached();
+  await act(async () => {
+    end();
+    end();
+  });
+  expect(state.list).toHaveBeenLastCalledWith(
+    expect.objectContaining(nextPage)
+  );
+  expect(button("克隆并创建 team/mobile")).toBeDefined();
+  expect(
+    renderer.root.findAllByProps({
+      accessibilityLabel: "克隆并创建 alice/demo",
+    })
+  ).toHaveLength(1);
+  await act(async () => {
+    end();
+  });
+  expect(state.list).toHaveBeenCalledTimes(2);
+});
+
+test("a local filter with no hits in the first page reaches later matches", async () => {
+  state.list
+    .mockResolvedValueOnce({
+      repos: [repo],
+      auth,
+      nextPage: { provider: "github", page: 2 },
+    })
+    .mockResolvedValue({
+      repos: [{ ...repo, id: "local", fullName: "alice/local", isLocal: true }],
+      auth,
+    });
+  await mount();
+  await press("全部状态");
+  expect(button("创建工作区 alice/local")).toBeDefined();
+});
+
+test("changing provider discards a pending next page", async () => {
+  let finish!: (value: unknown) => void;
+  state.list
+    .mockResolvedValueOnce({
+      repos: [repo],
+      auth,
+      nextPage: { provider: "github", page: 2 },
+    })
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+    )
+    .mockResolvedValue({ repos: [], auth });
+  await mount();
+  await act(async () => {
+    renderer.root.findByType("FlatList" as never).props.onEndReached();
+  });
+  await press("GitLab");
+  await act(async () => finish({ repos: [repo], auth }));
+  expect(button("克隆并创建 alice/demo")).toBeUndefined();
 });

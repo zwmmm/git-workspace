@@ -4,7 +4,7 @@ Browse GitHub and GitLab repositories, create a remote repository, or open a fol
 
 ## Browse repositories
 
-Search by repository name or description and filter by provider or local status. Each row shows the provider and whether the repository is already on the host. Clone and open a workspace in one step, or use the row menu to choose Local or Worktree. Discovery reads up to 30 repositories per provider.
+Search by repository name or description and filter by provider or local status. Each row shows the provider and whether the repository is already on the host. Clone and open a workspace in one step, or use the row menu to choose Local or Worktree. Scroll to load the next 30 repositories per provider. GitLab searches member projects on the configured instance. GitHub searches personal repositories synced to the host.
 
 ## Create a repository
 

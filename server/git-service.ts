@@ -11,6 +11,7 @@ const githubExec = (args: string[]) =>
   exec("gh", args, {
     env: { ...process.env, GH_HOST: "github.com" },
     timeout: 30_000,
+    maxBuffer: 16 * 1024 * 1024,
   });
 
 export function parseGitLabHost(urlOrHost?: string): string {
@@ -127,8 +128,9 @@ async function isGitRepoLocally(targetPath: string): Promise<boolean> {
   }
 }
 
+export const REPO_PAGE_SIZE = 30;
+
 interface RawGhRepo {
-  fullName?: string;
   nameWithOwner?: string;
   name?: string;
   description?: string;
@@ -138,43 +140,27 @@ interface RawGhRepo {
   defaultBranchRef?: { name?: string };
 }
 
-export async function fetchGitHubRepos(
-  query: string | undefined,
-  cloneBaseDir: string
-): Promise<RepoItem[]> {
+export async function fetchGitHubRepos(cloneBaseDir: string): Promise<RepoItem[]> {
   try {
-    let stdout = "";
-    if (query && query.trim()) {
-      const res = await githubExec([
-        "search",
-        "repos",
-        query.trim(),
-        "--limit",
-        "30",
-        "--json",
-        "fullName,name,description,url,sshUrl,isPrivate,defaultBranchRef",
-      ]);
-      stdout = res.stdout;
-    } else {
-      const res = await githubExec([
-        "repo",
-        "list",
-        "--limit",
-        "30",
-        "--json",
-        "nameWithOwner,name,description,url,sshUrl,isPrivate,defaultBranchRef",
-      ]);
-      stdout = res.stdout;
-    }
-
-    const items = JSON.parse(stdout || "[]") as RawGhRepo[];
+    const { stdout } = await githubExec([
+      "api",
+      "user/repos?type=owner&sort=created&per_page=100",
+      "--hostname",
+      "github.com",
+      "--paginate",
+      "--jq",
+      ".[] | {name, nameWithOwner:.full_name, description, url:.html_url, sshUrl:.ssh_url, isPrivate:.private, defaultBranchRef:{name:.default_branch}}",
+    ]);
+    const items = stdout
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as RawGhRepo);
     const results: RepoItem[] = [];
 
     for (const item of items) {
-      const fullName = item.fullName || item.nameWithOwner;
+      const fullName = item.nameWithOwner;
       if (!fullName) continue;
       const localPath = path.join(cloneBaseDir, "github.com", fullName);
-      const isLocal = await isGitRepoLocally(localPath);
 
       results.push({
         id: `github:${fullName}`,
@@ -189,7 +175,7 @@ export async function fetchGitHubRepos(
         defaultBranch: item.defaultBranchRef?.name || "main",
         provider: "github",
         isPrivate: Boolean(item.isPrivate),
-        isLocal,
+        isLocal: false,
         localPath,
       });
     }
@@ -218,18 +204,26 @@ interface RawGitLabRepo {
 export async function fetchGitLabRepos(
   query: string | undefined,
   gitlabUrl: string | undefined,
-  cloneBaseDir: string
+  cloneBaseDir: string,
+  page = 1
 ): Promise<RepoItem[]> {
   const host = parseGitLabHost(gitlabUrl);
   try {
-    const apiPath =
-      query && query.trim()
-        ? `projects?search=${encodeURIComponent(
-            query.trim()
-          )}&membership=true&per_page=30`
-        : `projects?membership=true&order_by=last_activity_at&per_page=30`;
-
-    const { stdout } = await exec("glab", ["api", apiPath, "--hostname", host]);
+    const params = new URLSearchParams({
+      membership: "true",
+      order_by: "last_activity_at",
+      per_page: String(REPO_PAGE_SIZE),
+      page: String(page),
+    });
+    if (query?.trim()) {
+      params.set("search", query.trim());
+      params.set("search_namespaces", "true");
+    }
+    const { stdout } = await exec(
+      "glab",
+      ["api", `projects?${params}`, "--hostname", host],
+      { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 }
+    );
 
     const items = JSON.parse(stdout || "[]") as RawGitLabRepo[];
     if (!Array.isArray(items)) throw new Error("GitLab 返回了无效的仓库列表");
@@ -240,7 +234,6 @@ export async function fetchGitLabRepos(
       const fullName = item.path_with_namespace;
       if (!fullName) continue;
       const localPath = path.join(cloneBaseDir, host, fullName);
-      const isLocal = await isGitRepoLocally(localPath);
 
       results.push({
         id: `gitlab:${host}:${fullName}`,
@@ -254,7 +247,7 @@ export async function fetchGitLabRepos(
         provider: "gitlab",
         isPrivate:
           item.visibility === "private" || item.visibility === "internal",
-        isLocal,
+        isLocal: false,
         localPath,
       });
     }

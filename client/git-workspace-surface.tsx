@@ -15,6 +15,7 @@ import {
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import {
+  FlatList,
   Icon,
   Modal,
   ScrollView,
@@ -35,6 +36,7 @@ import {
   type AuthStatus,
   type GitLabGroup,
   type RepoItem,
+  type RepoPage,
 } from "../shared/contracts";
 import { providerIcons } from "./provider-icons";
 import { messages } from "./messages";
@@ -104,6 +106,8 @@ export function GitWorkspaceSurface({
   const [search, setSearch] = useState(""),
     [query, setQuery] = useState("");
   const [repos, setRepos] = useState<RepoItem[]>([]);
+  const [nextPage, setNextPage] = useState<RepoPage>();
+  const listPending = useRef(false);
   const [loading, setLoading] = useState(true),
     [syncing, setSyncing] = useState(false);
   const [syncedAt, setSyncedAt] = useState<number>();
@@ -180,28 +184,53 @@ export function GitWorkspaceSurface({
     const timer = setTimeout(() => setQuery(search), 150);
     return () => clearTimeout(timer);
   }, [search]);
-  const load = useCallback(async () => {
-    if (!settings) return;
+  const load = useCallback(async (next?: RepoPage) => {
+    if (!settings || search !== query) return;
+    if (next && listPending.current) return;
+    listPending.current = true;
+    if (!next) setNextPage(undefined);
     const id = ++request.current,
       key = context;
     setLoading(true);
     try {
-      const result = await listRepos({ provider, query, gitlabUrl, cloneDir });
+      const result = await listRepos({
+        provider,
+        query,
+        gitlabUrl,
+        cloneDir,
+        ...next,
+      });
       if (!isCurrent(key) || id !== request.current) return;
-      setRepos(result.repos);
-      setAuth(result.auth || {});
-      setSyncedAt(result.lastSyncedAt);
-      setSyncing(Boolean(result.isSyncing));
-      setLoadError((result.errors || []).join("\n"));
+      setNextPage(result.nextPage);
+      if (next) {
+        setRepos((current) => {
+          const merged = new Map(current.map((repo) => [repo.id, repo]));
+          for (const repo of result.repos) merged.set(repo.id, repo);
+          return [...merged.values()];
+        });
+        if (result.errors?.length) setLoadError(result.errors.join("\n"));
+      } else {
+        setRepos(result.repos);
+        setAuth(result.auth || {});
+        setSyncedAt(result.lastSyncedAt);
+        setSyncing(Boolean(result.isSyncing));
+        setLoadError((result.errors || []).join("\n"));
+      }
     } catch (error) {
-      if (isCurrent(key) && id === request.current)
+      if (isCurrent(key) && id === request.current) {
+        setNextPage(undefined);
         setLoadError(errorText(error));
+      }
     } finally {
-      if (isCurrent(key) && id === request.current) setLoading(false);
+      if (isCurrent(key) && id === request.current) {
+        listPending.current = false;
+        setLoading(false);
+      }
     }
   }, [
     listRepos,
     provider,
+    search,
     query,
     gitlabUrl,
     cloneDir,
@@ -211,18 +240,21 @@ export function GitWorkspaceSurface({
   const latestLoad = useRef(load);
   latestLoad.current = load;
   useEffect(() => {
+    setRepos([]);
+    setNextPage(undefined);
+    setLoading(true);
     void load();
     return () => {
       request.current++;
     };
   }, [load]);
   useEffect(() => {
-    if (!syncing) return;
-    const timer = setInterval(() => {
+    if (!syncing || loading || syncLock.current) return;
+    const timer = setTimeout(() => {
       void load();
     }, 2000);
-    return () => clearInterval(timer);
-  }, [syncing, load]);
+    return () => clearTimeout(timer);
+  }, [syncing, loading, load]);
 
   const loadGroups = useCallback(async () => {
     const key = context,
@@ -708,6 +740,12 @@ export function GitWorkspaceSurface({
       localFilter === "all" ||
       (localFilter === "local" ? repo.isLocal : !repo.isLocal)
   );
+  const loadNextPage = useCallback(() => {
+    if (nextPage && !loading && !syncing) void load(nextPage);
+  }, [nextPage, loading, syncing, load]);
+  useEffect(() => {
+    if (visible.length === 0) loadNextPage();
+  }, [visible.length, loadNextPage]);
   const formTitle =
     form?.kind === "new"
       ? "新建仓库"
@@ -833,19 +871,26 @@ export function GitWorkspaceSurface({
           <Text style={styles.error}>请先检查插件设置</Text>
         ) : null}
       </View>
-      <ScrollView style={{ flex: 1 }}>
-        {loading && repos.length === 0 ? (
-          <View style={styles.empty}>
-            <ActivityIndicator color={theme.colors.foregroundMuted} />
-          </View>
-        ) : visible.length === 0 ? (
+      <FlatList
+        key={JSON.stringify([provider, query, localFilter])}
+        style={{ flex: 1 }}
+        data={visible}
+        keyExtractor={(repo) => repo.id}
+        onEndReachedThreshold={0.25}
+        onEndReached={loadNextPage}
+        ListEmptyComponent={!loading && !nextPage ? (
           <View style={styles.empty}>
             <Text style={styles.muted}>
               {search || localFilter !== "all" ? "没有匹配的仓库" : "暂无仓库"}
             </Text>
           </View>
-        ) : (
-          visible.map((repo) => (
+        ) : null}
+        ListFooterComponent={loading ? (
+          <ActivityIndicator color={theme.colors.foregroundMuted} />
+        ) : nextPage && localFilter !== "all" && visible.length > 0 ? (
+          button("加载更多", loadNextPage, { ghost: true, disabled: syncing })
+        ) : null}
+        renderItem={({ item: repo }) => (
             <View key={repo.id}>
               <View style={styles.row}>
                 <Icon
@@ -916,9 +961,8 @@ export function GitWorkspaceSurface({
                 </Text>
               ) : null}
             </View>
-          ))
         )}
-      </ScrollView>
+      />
       <View style={styles.footer}>
         <Text style={styles.muted}>GitHub · {accountText(auth.github)}</Text>
         <Text style={styles.muted}>GitLab · {accountText(auth.gitlab)}</Text>

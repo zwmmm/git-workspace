@@ -263,3 +263,80 @@ test("newly created repository is available before the next source sync", async 
     (await cache.getRepos({ provider: "github" })).repos.map((r) => r.fullName)
   ).toEqual(["acme/app"]);
 });
+
+test("GitLab searches membership beyond the cached first page without replacing it", async () => {
+  const mobile = {
+    ...repo,
+    provider: "gitlab",
+    id: "gitlab:gitlab.com:team/mobile",
+    fullName: "team/mobile",
+  };
+  await cache.syncAll();
+  remote.gitlab.mockResolvedValue([mobile]);
+  const result = await cache.getRepos({
+    provider: "gitlab",
+    query: " mobile ",
+  });
+  expect(result.repos.map((r) => r.fullName)).toEqual(["team/mobile"]);
+  expect(remote.gitlab).toHaveBeenLastCalledWith(
+    "mobile",
+    undefined,
+    expect.any(String),
+    1
+  );
+  expect((await cache.getRepos({ provider: "gitlab" })).repos).toEqual([]);
+});
+
+test("combined browsing continues only sources with more results", async () => {
+  remote.gitlab.mockResolvedValue(
+    Array.from({ length: 30 }, (_, i) => ({
+      ...repo,
+      provider: "gitlab",
+      id: "gitlab:" + i,
+      fullName: "team/app" + i,
+    }))
+  );
+  await cache.syncAll();
+  const first = await cache.getRepos({ provider: "all" });
+  expect(first.repos).toHaveLength(31);
+  expect(first.nextPage).toEqual({ provider: "gitlab", page: 2 });
+  remote.gitlab.mockResolvedValue([
+    { ...repo, provider: "gitlab", fullName: "team/mobile" },
+  ]);
+  const second = await cache.getRepos(first.nextPage!);
+  expect(second.repos.map((r) => r.fullName)).toEqual(["team/mobile"]);
+  expect(second.nextPage).toBeUndefined();
+});
+
+test("GitHub matches across the account before paging", async () => {
+  remote.github.mockResolvedValue(
+    Array.from({ length: 31 }, (_, i) => ({
+      ...repo,
+      id: "github:" + i,
+      fullName: "alice/app" + i,
+    }))
+  );
+  await cache.syncAll();
+  const first = await cache.getRepos({ provider: "github" });
+  expect(first.repos).toHaveLength(30);
+  expect(first.nextPage).toEqual({ provider: "github", page: 2 });
+  const result = await cache.getRepos({ provider: "github", query: "APP30" });
+  expect(result.repos.map((r) => r.fullName)).toEqual(["alice/app30"]);
+  expect(result.nextPage).toBeUndefined();
+});
+
+test("a GitLab outage preserves matching cache entries and GitHub search results", async () => {
+  remote.gitlab.mockResolvedValue([
+    {
+      ...repo,
+      provider: "gitlab",
+      id: "gitlab:gitlab.com:team/app",
+      fullName: "team/app",
+    },
+  ]);
+  await cache.syncAll();
+  remote.gitlab.mockRejectedValue(new Error("offline"));
+  const result = await cache.getRepos({ provider: "all", query: "app" });
+  expect(result.repos.map((r) => r.fullName)).toEqual(["acme/app", "team/app"]);
+  expect(result.errors).toEqual([expect.stringContaining("offline")]);
+});

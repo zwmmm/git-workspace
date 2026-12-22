@@ -42,10 +42,17 @@ export const RepoItemSchema = z.object({
 
 export type RepoItem = z.infer<typeof RepoItemSchema>;
 
+const repoPage = z.object({
+  provider: z.enum(["all", "github", "gitlab"]),
+  page: z.number().int().positive(),
+});
+export type RepoPage = z.infer<typeof repoPage>;
+
 export const ListReposRpc = defineRpc({
   name: "git.list-repos",
   input: z.object({
-    provider: z.enum(["all", "github", "gitlab"]).default("all"),
+    provider: repoPage.shape.provider.default("all"),
+    page: repoPage.shape.page.optional(),
     query: z.string().optional(),
     gitlabUrl: z.string().optional(),
     cloneDir: z.string().optional(),
@@ -53,6 +60,7 @@ export const ListReposRpc = defineRpc({
   }),
   output: z.object({
     repos: z.array(RepoItemSchema),
+    nextPage: repoPage.optional(),
     lastSyncedAt: z.number().optional(),
     isSyncing: z.boolean().optional(),
     syncedAt: z

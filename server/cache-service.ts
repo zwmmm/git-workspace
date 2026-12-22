@@ -1,8 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import type { RepoItem, AuthStatus } from "../shared/contracts";
+import type { RepoItem, AuthStatus, RepoPage } from "../shared/contracts";
 import {
+  REPO_PAGE_SIZE,
   fetchGitHubRepos,
   fetchGitLabRepos,
   checkGitHubAuth,
@@ -195,7 +196,7 @@ class RepoCacheService {
     const [ghAuth, glAuth, ghRepos, glRepos] = await Promise.allSettled([
       checkGitHubAuth(),
       checkGitLabAuth(gitlabUrl),
-      fetchGitHubRepos(undefined, baseDir),
+      fetchGitHubRepos(baseDir),
       fetchGitLabRepos(undefined, gitlabUrl, baseDir),
     ]);
     if (!this.cache.auth) this.cache.auth = {};
@@ -267,12 +268,14 @@ class RepoCacheService {
 
   async getRepos(params: {
     provider?: "all" | "github" | "gitlab";
+    page?: number;
     query?: string;
     gitlabUrl?: string;
     cloneDir?: string;
     forceRefresh?: boolean;
   }): Promise<{
     repos: RepoItem[];
+    nextPage?: RepoPage;
     lastSyncedAt: number;
     isSyncing: boolean;
     auth: { github: AuthStatus; gitlab: AuthStatus };
@@ -286,23 +289,47 @@ class RepoCacheService {
       void this.syncAll(params.gitlabUrl, params.cloneDir);
     }
 
-    let all: RepoItem[] = [];
-
-    if (
-      !params.provider ||
-      params.provider === "all" ||
-      params.provider === "github"
-    ) {
-      all.push(...this.cache.github);
+    const syncing = this.isSyncing;
+    const { provider = "all", page = 1 } = params;
+    const query = params.query?.trim() || "";
+    const q = query.toLowerCase();
+    const matches = (r: RepoItem) =>
+      !q ||
+      r.fullName.toLowerCase().includes(q) ||
+      r.name.toLowerCase().includes(q) ||
+      r.description.toLowerCase().includes(q);
+    const all: RepoItem[] = [];
+    const errors: string[] = [];
+    let moreGitHub = false;
+    let moreGitLab = false;
+    if (provider !== "gitlab") {
+      const github = q ? this.cache.github.filter(matches) : this.cache.github;
+      const end = page * REPO_PAGE_SIZE;
+      all.push(...github.slice(end - REPO_PAGE_SIZE, end));
+      moreGitHub = github.length > end;
+      errors.push(...this.sourceErrors("github", host));
     }
-
-    if (
-      !params.provider ||
-      params.provider === "all" ||
-      params.provider === "gitlab"
-    ) {
-      const glList = this.cache.gitlab[host] || [];
-      all.push(...glList);
+    if (provider !== "github") {
+      const cached = this.cache.gitlab[host] || [];
+      if (query || page > 1) {
+        try {
+          const gitlab = await fetchGitLabRepos(
+            query || undefined,
+            params.gitlabUrl,
+            baseDir,
+            page
+          );
+          all.push(...gitlab);
+          moreGitLab = gitlab.length === REPO_PAGE_SIZE;
+        } catch (error) {
+          errors.push(`GitLab (${host}): ${errorMessage(error)}`);
+          if (page === 1) all.push(...cached.filter(matches));
+        }
+      } else {
+        all.push(...cached);
+        moreGitLab = cached.length >= REPO_PAGE_SIZE;
+        errors.push(...this.sourceErrors("gitlab", host));
+      }
     }
 
     const updated = await Promise.all(
@@ -320,17 +347,6 @@ class RepoCacheService {
       })
     );
 
-    let filtered = updated;
-    if (params.query && params.query.trim()) {
-      const q = params.query.trim().toLowerCase();
-      filtered = updated.filter(
-        (r) =>
-          r.fullName.toLowerCase().includes(q) ||
-          r.name.toLowerCase().includes(q) ||
-          r.description.toLowerCase().includes(q)
-      );
-    }
-
     const auth = {
       github: this.cache.auth?.github || {
         installed: true,
@@ -345,7 +361,16 @@ class RepoCacheService {
     };
 
     return {
-      repos: filtered,
+      repos: updated,
+      nextPage:
+        moreGitHub || moreGitLab
+          ? {
+              page: page + 1,
+              provider: moreGitHub && moreGitLab
+                ? "all"
+                : moreGitHub ? "github" : "gitlab",
+            }
+          : undefined,
       lastSyncedAt:
         params.provider === "github"
           ? this.cache.syncedAt?.github || 0
@@ -356,8 +381,8 @@ class RepoCacheService {
         github: this.cache.syncedAt?.github,
         gitlab: this.cache.syncedAt?.gitlab?.[host],
       },
-      errors: this.sourceErrors(params.provider || "all", host),
-      isSyncing: this.isSyncing,
+      errors,
+      isSyncing: syncing,
       auth,
     };
   }
